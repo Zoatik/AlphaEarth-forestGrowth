@@ -8,6 +8,7 @@
 
 ## Papers
 - [AlphaEarth Foundations research paper](https://arxiv.org/pdf/2507.22291)
+- [Evaluating the Efficacy of AlphaEarth Embeddings for Tree Species Mapping in Complex Terrain](https://ieeexplore.ieee.org/stamp/stamp.jsp?tp=&arnumber=11548679)
 
 ## Articles
 - [Meet AI’s multitool: Vector embeddings](https://cloud.google.com/blog/topics/developers-practitioners/meet-ais-multitool-vector-embeddings?e=48754805&hl=en)

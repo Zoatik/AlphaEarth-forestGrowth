@@ -30,16 +30,43 @@
 > 2. don't compare the absolute values but work on differentials -> reduce the time dependence
 - [x] Adapted the preprocessing to concatenate datas from csv files
 
-## TODO 27.11.2026
+## 27.11.2026
 - [x] State report
 - [x] Fixed next steps
-- [ ] Only load AEF patches related to ICP observation points
 
+
+## 30.11.2026 + 01.12.2026
+- [x] Only load AEF patches related to ICP observation points
+- [x] Correlation matrix (pearson and spearman) on the AEF embeddings
+- [ ] Looked for other works / papers 
+    - [ ] forest coverage
+    - [x] species classification
+
+1. embeddings correlations
+![embeddings correlations image](res/AEF_embeddings_corr.png)
+
+2. summary
+![embeddings correlations summary image](res/AEF_embeddings_corr_summary.png)
+
+3. hist
+![embeddings correlations hist image](res/AEF_embeddings_corr_hist.png)
+
+4. matrix
+![embeddings correlations matrix image](res/AEF_embeddings_corr_matrix.png)
+
+
+> - As expected, most of the embeddings are moderately corrolated one to antoher. 
+> - Some stand out with a relatively low mean absolute corr ~ 0.15.
+> - Pearson and spearman show similar correlations. 
+> - Max mean absolute error is ~ 0.38 for both spearman and pearson. <br>
+
+- The information is spread amoung most of the embeddings.
+- These results imply that no obvious cut can be done to prune inputs from AEF.
 
 ## TODO undefined
-- [ ] Merge / bind both sides results
-- [ ] Align the ICP and AEF data spatially and temporally.
-- [ ] Assess correlations between AEF embedding components.
+- [x] Merge / bind both sides results
+- [x] Align the ICP and AEF data spatially and temporally.
+- [x] Assess correlations between AEF embedding components.
 - [ ] Assess relationships AEF embeddings - forest cover + classification model.
 - [ ] Assess relationships AEF embeddings - tree species + classification model.
 - [ ] Assess relationships (diff) AEF embeddings - defoliation + regression model.
