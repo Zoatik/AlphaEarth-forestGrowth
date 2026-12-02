@@ -43,16 +43,28 @@
     - [x] species classification
 
 1. embeddings correlations
-![embeddings correlations image](res/AEF_embeddings_corr.png)
+
+   <p align="left">
+     <img src="res/AEF_embeddings_corr.png" width="600" alt="Embeddings correlations">
+   </p>
 
 2. summary
-![embeddings correlations summary image](res/AEF_embeddings_corr_summary.png)
+
+   <p align="left">
+     <img src="res/AEF_embeddings_corr_summary.png" width="600" alt="Embeddings correlations summary">
+   </p>
 
 3. hist
-![embeddings correlations hist image](res/AEF_embeddings_corr_hist.png)
+
+   <p align="left">
+     <img src="res/AEF_embeddings_corr_hist.png" width="600" alt="Embeddings correlations histogram">
+   </p>
 
 4. matrix
-![embeddings correlations matrix image](res/AEF_embeddings_corr_matrix.png)
+
+   <p align="left">
+     <img src="res/AEF_embeddings_corr_matrix.png" width="600" alt="Embeddings correlations matrix">
+   </p>
 
 
 > - As expected, most of the embeddings are moderately corrolated one to antoher. 
@@ -63,11 +75,42 @@
 - The information is spread amoung most of the embeddings.
 - These results imply that no obvious cut can be done to prune inputs from AEF.
 
+# 02.12.2026
+- [x] Found the [ESA Worldcover](https://esa-worldcover.org/en) data set
+    - Reference for the Forest coverage model
+    - Accessible directly from the Earth Engine API
+- [x] Performed multiple statistical analysis
+    - Correlations between each AEF embedding and forest coverage
+
+        <p align="left">
+          <img src="res/AEF_embeddings_forest_coverage_corr.png" width="600" alt="Correlation between AEF embeddings and forest coverage">
+        </p>
+
+    - PCA on the two main components
+
+        <p align="left">
+          <img src="res/AEF_embeddings_forest_coverage_PCA.png" width="600" alt="PCA of AEF embeddings colored by forest coverage">
+        </p>
+
+- [x] Two prediction models : Logistic and Random Forest
+    - Both have excellent results
+
+| model | accuracy | f1_macro |
+| :--- | ---: | ---: |
+| logistic | 0.993639 | 0.993563 |
+| random_forest | 0.980916 | 0.980679 |
+
+| Logistic regression | Random Forest |
+| :--- | :--- |
+| <img src="res/model_logistic_forest_coverage_conf_matrix.png" width="350" alt="Logistic regression confusion matrix"> | <img src="res/model_rf_forest_coverage_conf_matrix.png" width="350" alt="Random Forest confusion matrix"> |
+
+> The fact that the logistic model outperforms the random forest is a good indicator that the embeddings contain the information flat, without nested non-linear relations.
+
 ## TODO undefined
 - [x] Merge / bind both sides results
 - [x] Align the ICP and AEF data spatially and temporally.
 - [x] Assess correlations between AEF embedding components.
-- [ ] Assess relationships AEF embeddings - forest cover + classification model.
+- [x] Assess relationships AEF embeddings - forest cover + classification model.
 - [ ] Assess relationships AEF embeddings - tree species + classification model.
 - [ ] Assess relationships (diff) AEF embeddings - defoliation + regression model.
 - [ ] Assess relationships (diff) AEF embeddings - growth + regression model.
