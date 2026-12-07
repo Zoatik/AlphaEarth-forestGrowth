@@ -3,8 +3,11 @@ from pathlib import Path
 import ee
 import numpy as np
 import pandas as pd
+import sys
 
-from constants import *
+ML_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(ML_DIR))
+from ml.forest_coverage.constants import *
 
 
 def make_patches(region_id, lon, lat, transformer):
