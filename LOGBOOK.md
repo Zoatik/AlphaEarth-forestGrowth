@@ -75,7 +75,7 @@
 - The information is spread amoung most of the embeddings.
 - These results imply that no obvious cut can be done to prune inputs from AEF.
 
-# 02.12.2026
+## 02.12.2026
 - [x] Found the [ESA Worldcover](https://esa-worldcover.org/en) data set
     - Reference for the Forest coverage model
     - Accessible directly from the Earth Engine API
@@ -106,12 +106,39 @@
 
 > The fact that the logistic model outperforms the random forest is a good indicator that the embeddings contain the information flat, without nested non-linear relations.
 
+## 03.12.2026 - 04.12.2026
+
+- [x] Built a 2017–2024 ICP dataset from the crown condition (CC) and growth (GR) surveys
+  - Used SI-TCO to link tree ids across surveys and added rounded + precise plot coordinates
+- [x] Extracted the 64 annual AEF embedding dimensions averaged over 50 × 50 m patches centred on precise plot coordinates
+
+## 05.12.2026
+
+- [x] Split the data by plot ID -> All years from a plot stay in the same set
+- [x] Compared a mean baseline, logistic regression, random forest, and a small dense network for composition prediction
+
+## 06.12.2026
+- [x] Trained separate classifiers for the dominant taxon per plot-year
+- [x] Compared the dominant-taxon results with [Wang et al.'s AEF study](docs/Evaluating_the_Efficacy_of_AlphaEarth_Embeddings_for_Tree_Species_Mapping_in_Complex_Terrain.pdf) 
+
+> - The main challenge is the non-diversity in the data. Most of the observed trees belong to few species.
+> - Random forest and logistic regression still show better results than baseline for both composition and dominant predictions. 
+> - The comparison to the Wang et al.'s AEF study cannot be made as-is. In the study, reference plots are kept if there is 65% or more of the dominant specie.
+
+## TODO 08.12.2026
+- [ ] Split trees by type and not species - ref. to the icp-forest-xai paper separation
+  - Train a class. model on that
+- [ ] Remove temporal aspect : aggregate plots over time and perform prediction on those aggregations
+
+
+
+
 ## TODO undefined
 - [x] Merge / bind both sides results
 - [x] Align the ICP and AEF data spatially and temporally.
 - [x] Assess correlations between AEF embedding components.
 - [x] Assess relationships AEF embeddings - forest cover + classification model.
-- [ ] Assess relationships AEF embeddings - tree species + classification model.
+- [~] Assess relationships AEF embeddings - tree species + classification model.
 - [ ] Assess relationships (diff) AEF embeddings - defoliation + regression model.
 - [ ] Assess relationships (diff) AEF embeddings - growth + regression model.
 
