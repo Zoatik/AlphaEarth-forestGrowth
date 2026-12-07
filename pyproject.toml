@@ -16,4 +16,5 @@ dependencies = [
     "pyproj>=3.8.0",
     "scikit-learn>=1.9.1",
     "seaborn>=0.13.2",
+    "torch>=2.15.0",
 ]
