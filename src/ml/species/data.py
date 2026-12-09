@@ -24,18 +24,32 @@ from utils import dms_to_decimal
 def prepare_datasets():
     """
     Prepare the datasets needed for species related analysis. <br>
-    Returns the datasets paths as dict with keys : `icp`, `aef`, `composite`
+    Returns the dataset paths for ICP and the raw and mean AEF, composite, and focused datasets.
     """
     # Prepare icp related datset
     icp_path = prepare_icp_dataset()
 
     # Prepare aef related dataset
-    aef_path = prepare_aef_dataset(icp_path)
+    aef_raw_path = prepare_aef_raw_dataset(icp_path)
+    aef_mean_path = prepare_aef_mean_dataset(aef_raw_path)
 
     # Prepare composite dataset (aef + icp)
-    composite_path = prepare_comp_dataset(icp_path, aef_path)
+    composite_mean_path = prepare_comp_mean_dataset(icp_path, aef_mean_path)
+    composite_raw_path = prepare_comp_raw_dataset(icp_path, aef_raw_path)
 
-    return {"icp": icp_path, "aef": aef_path, "composite": composite_path}
+    # Prepare focused species composite dataset
+    focused_mean_path = prepare_focused_mean_species(composite_mean_path)
+    focused_raw_path = prepare_focused_raw_species(composite_raw_path)
+
+    return {
+        "icp": icp_path,
+        "aef_raw": aef_raw_path,
+        "aef_mean": aef_mean_path,
+        "composite_raw": composite_raw_path,
+        "composite_mean": composite_mean_path,
+        "focus_raw": focused_raw_path,
+        "focus_mean": focused_mean_path,
+    }
 
 
 def prepare_icp_dataset(
@@ -74,14 +88,14 @@ def prepare_icp_dataset(
     return out_path
 
 
-def prepare_aef_dataset(
+def prepare_aef_raw_dataset(
     icp_data_path: Path = ICP_AXEL_DIR / "icp_species_2017_2024.csv",
-    out_path: Path = AEF_DIR / "aef_species_2017_2024.csv",
+    out_path: Path = AEF_DIR / "aef_raw_2017_2024.csv",
     force=False,
 ) -> Path:
     """
-    Prepare AEF dataset with 50m x 50m squares (mean) around precise coordinates from `icp_data_path`. <br>
-    The output dataset columns are : `plot_id` | `year` | `longitude` | `latitude` | `A0, A1, ..., A63` <br>
+    Prepare AEF dataset with 50m x 50m squares (raw) around precise coordinates from `icp_data_path`. <br>
+    The output dataset columns are : `plot_id` | `year` | `longitude` | `latitude` | `pixel_id` |`A0, A1, ..., A63` <br>
     `force = True` recreates all, even if the output file already exists.
     """
     if not force and out_path.exists():
@@ -145,10 +159,10 @@ def prepare_aef_dataset(
         batches[year, crs].append(ee.Feature(patch, {"plot_id": plot_id, "year": year}))
 
     aef = ee.ImageCollection("GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL").select(BANDS)
-    properties = [*keys, "valid_fraction", *BANDS]
+    reducer = ee.Reducer.toList(len(BANDS) + 2).setOutputs(["pixels"])
     rows = []
 
-    batch_size = 120
+    batch_size = 50
     total_batches = sum(
         (len(features) + batch_size - 1) // batch_size for features in batches.values()
     )
@@ -158,6 +172,9 @@ def prepare_aef_dataset(
     ) as progress:
         for (year, crs), features in sorted(batches.items()):
             annual = aef.filterDate(f"{year}-01-01", f"{year + 1}-01-01")
+            pixel_coordinates = ee.Image.pixelCoordinates(
+                ee.Projection(crs, GRID_TRANSFORM)
+            )
             progress.set_postfix_str(f"{year} · {crs}")
 
             for start in range(0, len(features), batch_size):
@@ -168,50 +185,127 @@ def prepare_aef_dataset(
                     .select(BANDS)
                 )
                 valid = image.mask().reduce(ee.Reducer.min())
-                stack = image.updateMask(valid).addBands(
-                    valid.unmask(0, False).rename("valid_fraction")
-                )
+                stack = pixel_coordinates.addBands(image).updateMask(valid)
 
                 result = (
                     stack.reduceRegions(
                         collection=patches,
-                        reducer=ee.Reducer.mean(),
+                        reducer=reducer,
                         crs=crs,
                         crsTransform=GRID_TRANSFORM,
                         tileScale=4,
                     )
-                    .select(properties, retainGeometry=False)
+                    .select([*keys, "pixels"], retainGeometry=False)
                     .getInfo()
                 )
-                rows.extend(feature["properties"] for feature in result["features"])
+                for feature in result["features"]:
+                    properties = feature["properties"]
+                    pixels = np.asarray(
+                        properties.get("pixels") or [], dtype=np.float64
+                    )
+                    if (
+                        pixels.shape != (25, len(BANDS) + 2)
+                        or not np.isfinite(pixels).all()
+                    ):
+                        continue
+                    if len(np.unique(pixels[:, :2], axis=0)) != 25:
+                        continue
+                    # Sort by grid row, then column, from the northwest corner.
+                    order = np.lexsort((pixels[:, 0], pixels[:, 1]))
+                    rows.extend(
+                        (properties["plot_id"], properties["year"], pixel_id, *values)
+                        for pixel_id, values in enumerate(pixels[order, 2:])
+                    )
                 progress.update(1)
 
-    embeddings = (
-        pl.from_dicts(
-            rows,
-            schema={
-                "plot_id": pl.String,
-                "year": pl.Int64,
-                "valid_fraction": pl.Float64,
-                **dict.fromkeys(BANDS, pl.Float64),
-            },
-        )
-        .filter(
-            pl.col("valid_fraction") >= 0.999999,
-            pl.all_horizontal(pl.col(BANDS).is_finite()),
-        )
-        .drop("valid_fraction")
+    embeddings = pl.DataFrame(
+        rows,
+        schema={
+            "plot_id": pl.String,
+            "year": pl.Int64,
+            "pixel_id": pl.Int64,
+            **dict.fromkeys(BANDS, pl.Float64),
+        },
+        orient="row",
     )
     dataset = (
-        requests.join(embeddings, on=keys, validate="1:1")
-        .select(*keys, "longitude", "latitude", *BANDS)
-        .sort(keys)
+        embeddings.join(requests, on=keys, validate="m:1")
+        .select(*keys, "longitude", "latitude", "pixel_id", *BANDS)
+        .sort([*keys, "pixel_id"])
     )
 
     if dataset.is_empty():
         raise ValueError("No 50 m patches contain complete AlphaEarth data.")
 
-    # Replace the output only after the new CSV has been written successfully
+    _write_dataset_csv(dataset, out_path)
+    n_patches = dataset.select(pl.struct(keys).n_unique()).item()
+    print(
+        f"Saved {dataset.height:,} pixels for {n_patches:,} of {requests.height:,} plot-years to {out_path}."
+    )
+    return out_path
+
+
+def prepare_aef_mean_dataset(
+    aef_raw_data_path: Path = AEF_DIR / "aef_raw_2017_2024.csv",
+    out_path: Path = AEF_DIR / "aef_mean_2017_2024.csv",
+    force=False,
+) -> Path:
+    """
+    Prepare AEF dataset with 50m x 50m squares (mean) around precise coordinates. <br>
+    The output dataset columns are : `plot_id` | `year` | `longitude` | `latitude` | `A0, A1, ..., A63` <br>
+    `force = True` recreates all, even if the output file already exists.
+    """
+    if not force and out_path.exists():
+        return out_path
+
+    keys = ["plot_id", "year"]
+    coordinates = ["longitude", "latitude"]
+    dataset = (
+        pl.scan_csv(
+            aef_raw_data_path,
+            schema_overrides={
+                "plot_id": pl.String,
+                "year": pl.Int64,
+                "pixel_id": pl.Int64,
+                **dict.fromkeys([*coordinates, *BANDS], pl.Float64),
+            },
+        )
+        .select(*keys, *coordinates, "pixel_id", *BANDS)
+        .drop_nulls(keys)
+        .group_by(keys)
+        .agg(
+            pl.col(coordinates).first(),
+            pl.col(BANDS).mean(),
+            complete=_complete_aef_patch(coordinates),
+        )
+        .filter(pl.col("complete"))
+        .select(*keys, *coordinates, *BANDS)
+        .sort(keys)
+        .collect()
+    )
+    if dataset.is_empty():
+        raise ValueError("No plot-years contain a complete 25-pixel AEF patch.")
+
+    _write_dataset_csv(dataset, out_path)
+    print(f"Saved mean embeddings for {dataset.height:,} plot-years to {out_path}.")
+    return out_path
+
+
+def _complete_aef_patch(coordinates: list[str]) -> pl.Expr:
+    return (
+        (pl.len() == 25)
+        & (pl.col("pixel_id").n_unique() == 25)
+        & (pl.struct(coordinates).n_unique() == 1)
+        & pl.all_horizontal(
+            pl.col("pixel_id").is_between(0, 24),
+            pl.col([*coordinates, *BANDS]).is_finite(),
+        )
+        .fill_null(False)
+        .all()
+    )
+
+
+def _write_dataset_csv(dataset: pl.DataFrame, out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=out_path.parent, suffix=".csv", delete=False) as temp:
         temporary_path = Path(temp.name)
@@ -222,14 +316,11 @@ def prepare_aef_dataset(
     finally:
         temporary_path.unlink(missing_ok=True)
 
-    print(f"Saved {dataset.height:,} of {requests.height:,} plot-years to {out_path}.")
-    return out_path
 
-
-def prepare_comp_dataset(
+def prepare_comp_mean_dataset(
     icp_data_path: Path = ICP_AXEL_DIR / "icp_species_2017_2024.csv",
-    aef_data_path: Path = AEF_DIR / "aef_species_2017_2024.csv",
-    out_path: Path = DATA_DIR / "composite_species_2017_2024.csv",
+    aef_data_path: Path = AEF_DIR / "aef_mean_2017_2024.csv",
+    out_path: Path = DATA_DIR / "composite_mean_species_2017_2024.csv",
     force=False,
 ) -> Path:
     """
@@ -237,6 +328,28 @@ def prepare_comp_dataset(
     The output dataset columns are :  `plot_id` | `longitude` | `latitude` | `tree_specie` | `year` | `proportion` <br>
     `force = True` recreates all, even if the output file already exists.
     """
+    return _prepare_composite(
+        icp_data_path, aef_data_path, out_path, raw=False, force=force
+    )
+
+
+def prepare_comp_raw_dataset(
+    icp_data_path: Path = ICP_AXEL_DIR / "icp_species_2017_2024.csv",
+    aef_data_path: Path = AEF_DIR / "aef_raw_2017_2024.csv",
+    out_path: Path = DATA_DIR / "composite_raw_species_2017_2024.csv",
+    force=False,
+) -> Path:
+    """
+    Prepare composite data with one row per plot-year, taxon, and AEF pixel.
+    Taxon proportions describe the plot-year and are repeated for each pixel.
+    `force = True` recreates all, even if the output file already exists.
+    """
+    return _prepare_composite(
+        icp_data_path, aef_data_path, out_path, raw=True, force=force
+    )
+
+
+def _prepare_composite(icp_data_path, aef_data_path, out_path, *, raw, force) -> Path:
     if not force and out_path.exists():
         return out_path
 
@@ -269,22 +382,30 @@ def prepare_comp_dataset(
     )
 
     coordinates = ["longitude", "latitude"]
+    pixel_columns = ["pixel_id"] if raw else []
     aef = pl.read_csv(
         aef_data_path,
-        columns=[*keys, *coordinates, *BANDS],
+        columns=[*keys, *coordinates, *pixel_columns, *BANDS],
         schema_overrides={
             "plot_id": pl.String,
             "year": pl.Int64,
+            **dict.fromkeys(pixel_columns, pl.Int64),
             **dict.fromkeys([*coordinates, *BANDS], pl.Float64),
         },
-    ).filter(
-        pl.col("plot_id").is_not_null(),
-        pl.col("year").is_not_null(),
-        pl.all_horizontal(pl.col([*coordinates, *BANDS]).is_finite()),
-    )
+    ).drop_nulls(keys)
+    if raw:
+        complete = (
+            aef.group_by(keys)
+            .agg(complete=_complete_aef_patch(coordinates))
+            .filter(pl.col("complete"))
+            .select(keys)
+        )
+        aef = aef.join(complete, on=keys, how="semi")
+    else:
+        aef = aef.filter(pl.all_horizontal(pl.col([*coordinates, *BANDS]).is_finite()))
 
     dataset = (
-        composition.join(aef, on=keys, how="inner", validate="m:1")
+        composition.join(aef, on=keys, how="inner", validate="m:m" if raw else "m:1")
         .select(
             "plot_id",
             "longitude",
@@ -292,29 +413,145 @@ def prepare_comp_dataset(
             "tree_specie",
             "year",
             "proportion",
+            *pixel_columns,
             *BANDS,
         )
-        .sort([*keys, "tree_specie"])
+        .sort([*keys, *pixel_columns, "tree_specie"])
     )
     if dataset.is_empty():
         raise ValueError("No ICP plot-years match valid AlphaEarth embeddings.")
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=out_path.parent, suffix=".csv", delete=False) as temp:
-        temporary_path = Path(temp.name)
-
-    try:
-        dataset.write_csv(temporary_path)
-        temporary_path.replace(out_path)
-    finally:
-        temporary_path.unlink(missing_ok=True)
-
+    _write_dataset_csv(dataset, out_path)
     n_matched = dataset.select(pl.struct(keys).n_unique()).item()
     n_icp = composition.select(pl.struct(keys).n_unique()).item()
     print(
         f"Saved {dataset.height:,} rows for {n_matched:,} of {n_icp:,} ICP plot-years."
     )
     return out_path
+
+
+def prepare_focused_mean_species(
+    composite_data_path: Path = DATA_DIR / "composite_mean_species_2017_2024.csv",
+    out_path: Path = DATA_DIR / "focused_mean_species_2017_2024.csv",
+    force=False,
+) -> Path:
+    """
+    Write focused taxon proportions with the coordinates and AEF bands from the composite.
+    Codes 20, 118, and 134 represent beech, Norway spruce, and Scots pine.
+    Code 98 pools oak codes 48, 51, and 98. Code -1 represents all other taxa.
+    Keep all plot-years after grouping, including those dominated by Other.
+    Set force to regenerate the CSV.
+    """
+    return _prepare_focused_species(
+        composite_data_path, out_path, raw=False, force=force
+    )
+
+
+def prepare_focused_raw_species(
+    composite_data_path: Path = DATA_DIR / "composite_raw_species_2017_2024.csv",
+    out_path: Path = DATA_DIR / "focused_raw_species_2017_2024.csv",
+    force=False,
+) -> Path:
+    """
+    Prepare focused taxon proportions with one row per plot-year, class, and AEF pixel.
+    Use the same grouping as prepare_focused_mean_species for all plot-years.
+    `force = True` recreates all, even if the output file already exists.
+    """
+    return _prepare_focused_species(
+        composite_data_path, out_path, raw=True, force=force
+    )
+
+
+def _prepare_focused_species(composite_data_path, out_path, *, raw, force) -> Path:
+    if not force and out_path.exists():
+        return out_path
+
+    keys = ["plot_id", "year"]
+    coordinates = ["longitude", "latitude"]
+    composite = pl.read_csv(
+        composite_data_path,
+        schema_overrides={
+            "plot_id": pl.String,
+            "year": pl.Int64,
+            "tree_specie": pl.Int64,
+        },
+    )
+    taxon = pl.col("tree_specie")
+    # Count each observed taxon proportion once, even when repeated across pixels.
+    taxon_keys = [*keys, "tree_specie"]
+    taxon_proportions = (
+        composite.select(*taxon_keys, "proportion").unique().sort(taxon_keys)
+    )
+    n_taxon_records = taxon_proportions.select(pl.struct(taxon_keys).n_unique()).item()
+    if n_taxon_records != taxon_proportions.height:
+        raise ValueError("Conflicting taxon proportions for the same plot-year.")
+    composition = (
+        taxon_proportions.with_columns(
+            pl.when(taxon.is_in([48, 51, 98]))
+            .then(98)
+            .when(taxon.is_in([20, 118, 134]))
+            .then(taxon)
+            .otherwise(-1)
+            .alias("tree_specie")
+        )
+        .group_by(*keys, "tree_specie", maintain_order=True)
+        .agg(pl.col("proportion").sum())
+    )
+
+    pixel_columns = ["pixel_id"] if raw else []
+    embeddings = composite.select(*keys, *coordinates, *pixel_columns, *BANDS).unique()
+    if raw:
+        n_pixels = embeddings.select(pl.struct(*keys, "pixel_id").n_unique()).item()
+        if n_pixels != embeddings.height:
+            raise ValueError(
+                "Conflicting AEF features for the same plot-year and pixel."
+            )
+    dataset = (
+        composition.join(embeddings, on=keys, validate="m:m" if raw else "m:1")
+        .select(
+            "plot_id",
+            *coordinates,
+            "tree_specie",
+            "year",
+            "proportion",
+            *pixel_columns,
+            *BANDS,
+        )
+        .sort([*keys, *pixel_columns, "tree_specie"])
+    )
+    if dataset.is_empty():
+        raise ValueError("No plot-years have grouped taxon proportions and AEF embeddings.")
+
+    _write_dataset_csv(dataset, out_path)
+    n_plot_years = dataset.select(pl.struct(keys).n_unique()).item()
+    print(
+        f"Saved {n_plot_years:,} plot-years across {dataset['plot_id'].n_unique():,} plots to {out_path}."
+    )
+    return out_path
+
+
+def load_aef_pixel_patches(aef_data_path: Path, plot_years: pl.DataFrame) -> np.ndarray:
+    """Load one row-major 5 x 5 AEF patch per requested plot-year, in input order."""
+    keys = ["plot_id", "year"]
+    requests = plot_years.select(keys).with_row_index("patch_index")
+    pixels = (
+        pl.scan_csv(aef_data_path, schema_overrides={"plot_id": pl.String})
+        .select(*keys, "pixel_id", *BANDS)
+        .unique()
+        .join(requests.lazy(), on=keys, validate="m:1")
+        .sort(["patch_index", "pixel_id"])
+        .collect()
+    )
+    if not (
+        np.array_equal(pixels["patch_index"].to_numpy(), np.repeat(np.arange(requests.height), 25))
+        and np.array_equal(pixels["pixel_id"].to_numpy(), np.tile(np.arange(25), requests.height))
+    ):
+        raise ValueError("Expected exactly one of each pixel ID (0 to 24) per plot-year.")
+
+    values = pixels.select(BANDS).to_numpy()
+    if not np.isfinite(values).all():
+        raise ValueError("Expected finite AEF embeddings for every requested pixel.")
+    return values.reshape(requests.height, 5, 5, len(BANDS))
 
 
 def get_top_n_species(df: pl.DataFrame | pl.LazyFrame, n: int = 20) -> list[int]:
