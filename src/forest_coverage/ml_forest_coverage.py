@@ -5,9 +5,9 @@ import numpy as np
 import pandas as pd
 import sys
 
-ML_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(ML_DIR))
-from ml.forest_coverage.constants import *
+SRC_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SRC_DIR))
+from forest_coverage.constants import *
 
 
 def make_patches(region_id, lon, lat, transformer):

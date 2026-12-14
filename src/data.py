@@ -1,60 +1,60 @@
-import sys
-from pathlib import Path
-
-SRC_DIR = Path(__file__).resolve().parent.parent.parent
-
-sys.path.insert(0, str(SRC_DIR))
-
-import ee
-import matplotlib.pyplot as plt
-import numpy as np
-import polars as pl
-from tqdm.auto import tqdm
-
 from collections import defaultdict
 from math import floor
+from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+import ee
+import numpy as np
+import polars as pl
 from pyproj import Transformer
+from tqdm.auto import tqdm
 
-from ml.species.constants import *
 from utils import dms_to_decimal
+
+ROOT = Path(__file__).resolve().parents[1]
+
+DATA_DIR = ROOT / "data"
+ICP_DIR = DATA_DIR / "ICP"
+ICP_AXEL_DIR = ICP_DIR / "axel"
+AEF_DIR = DATA_DIR / "AEF"
+
+CC_PATH = ICP_DIR / "595_cc_20260309084712" / "cc_trc.csv"
+GR_PATH = ICP_DIR / "595_gr_20261112121624" / "gr_ipm.csv"
+SI_TCO_PATH = ICP_DIR / "595_si_20260309085250" / "si_tco.csv"
+GPD_PATH = ICP_DIR / "gpd_level_ii.csv"
+
+AEF_DIR.mkdir(parents=True, exist_ok=True)
+ICP_AXEL_DIR.mkdir(parents=True, exist_ok=True)
+
+
+BANDS = [f"A{i:02d}" for i in range(64)]
+MEAN_BANDS = [f"{band}_mean" for band in BANDS]
+
+CRS = "EPSG:3035"  # meters
+GRID_TRANSFORM = [10, 0, 0, 0, -10, 0]
+
+DATASET_PATHS = {
+    "icp": ICP_AXEL_DIR / "icp_species_2017_2024.csv",
+    "aef_raw": AEF_DIR / "aef_raw_2017_2024.csv",
+    "aef_mean": AEF_DIR / "aef_mean_2017_2024.csv",
+}
+
+AEF_SUMMARY_COLUMNS = [
+    *MEAN_BANDS,
+    *(f"{band}_median" for band in BANDS),
+    *(f"{band}_std" for band in BANDS),
+]
 
 
 def prepare_datasets():
-    """
-    Prepare the datasets needed for species related analysis. <br>
-    Returns the dataset paths for ICP and the raw and mean AEF, composite, and focused datasets.
-    """
-    # Prepare icp related datset
-    icp_path = prepare_icp_dataset()
-
-    # Prepare aef related dataset
-    aef_raw_path = prepare_aef_raw_dataset(icp_path)
-    aef_mean_path = prepare_aef_mean_dataset(aef_raw_path)
-
-    # Prepare composite dataset (aef + icp)
-    composite_mean_path = prepare_comp_mean_dataset(icp_path, aef_mean_path)
-    composite_raw_path = prepare_comp_raw_dataset(icp_path, aef_raw_path)
-
-    # Prepare focused species composite dataset
-    focused_mean_path = prepare_focused_mean_species(composite_mean_path)
-    focused_raw_path = prepare_focused_raw_species(composite_raw_path)
-
-    return {
-        "icp": icp_path,
-        "aef_raw": aef_raw_path,
-        "aef_mean": aef_mean_path,
-        "composite_raw": composite_raw_path,
-        "composite_mean": composite_mean_path,
-        "focus_raw": focused_raw_path,
-        "focus_mean": focused_mean_path,
-    }
+    """Prepare the shared ICP inventory and the raw and summarized AEF datasets."""
+    icp_path = prepare_icp_dataset(DATASET_PATHS["icp"])
+    aef_raw_path = prepare_aef_raw_dataset(icp_path, DATASET_PATHS["aef_raw"])
+    aef_mean_path = prepare_aef_mean_dataset(aef_raw_path, DATASET_PATHS["aef_mean"])
+    return {"icp": icp_path, "aef_raw": aef_raw_path, "aef_mean": aef_mean_path}
 
 
-def prepare_icp_dataset(
-    out_path: Path = ICP_AXEL_DIR / "icp_species_2017_2024.csv", force=False
-) -> Path:
+def prepare_icp_dataset(out_path: Path = DATASET_PATHS["icp"], force=False) -> Path:
     """
     Prepare species related dataset. <br>
     The output dataset columns are : `tree_id` | `plot_id` | `longitude` | `latitude` | `code_tree_species` | `year` <br>
@@ -75,13 +75,13 @@ def prepare_icp_dataset(
 
     # retrieve non-precise coord. with gdp dataset
     print("## Retrieving rounded coordinates...")
-    species_df = _retrieve_coords(cleaned_trees)
+    coords_df = _retrieve_coords(cleaned_trees)
 
     # Retrieve precise coordinates from si_plt_precise_coords.csv
     print("## Retrieving precise coordinates...")
-    species_df = _retrieve_precised_coords(species_df)
+    coords_df = _retrieve_precised_coords(coords_df)
 
-    species_df.write_csv(out_path)
+    coords_df.write_csv(out_path)
 
     print(f"Species dataset saved to {out_path}.")
 
@@ -89,8 +89,8 @@ def prepare_icp_dataset(
 
 
 def prepare_aef_raw_dataset(
-    icp_data_path: Path = ICP_AXEL_DIR / "icp_species_2017_2024.csv",
-    out_path: Path = AEF_DIR / "aef_raw_2017_2024.csv",
+    icp_data_path: Path = DATASET_PATHS["icp"],
+    out_path: Path = DATASET_PATHS["aef_raw"],
     force=False,
 ) -> Path:
     """
@@ -246,13 +246,14 @@ def prepare_aef_raw_dataset(
 
 
 def prepare_aef_mean_dataset(
-    aef_raw_data_path: Path = AEF_DIR / "aef_raw_2017_2024.csv",
-    out_path: Path = AEF_DIR / "aef_mean_2017_2024.csv",
+    aef_raw_data_path: Path = DATASET_PATHS["aef_raw"],
+    out_path: Path = DATASET_PATHS["aef_mean"],
     force=False,
 ) -> Path:
     """
-    Prepare AEF dataset with 50m x 50m squares (mean) around precise coordinates. <br>
-    The output dataset columns are : `plot_id` | `year` | `longitude` | `latitude` | `A0, A1, ..., A63` <br>
+    Summarize the 25 pixels in each 50m x 50m AEF patch around precise coordinates.
+    For each band, write its mean, median, and population standard deviation in
+    columns suffixed with `_mean`, `_median`, and `_std`.
     `force = True` recreates all, even if the output file already exists.
     """
     if not force and out_path.exists():
@@ -275,11 +276,13 @@ def prepare_aef_mean_dataset(
         .group_by(keys)
         .agg(
             pl.col(coordinates).first(),
-            pl.col(BANDS).mean(),
+            pl.col(BANDS).mean().name.suffix("_mean"),
+            pl.col(BANDS).median().name.suffix("_median"),
+            pl.col(BANDS).std(ddof=0).name.suffix("_std"),
             complete=_complete_aef_patch(coordinates),
         )
         .filter(pl.col("complete"))
-        .select(*keys, *coordinates, *BANDS)
+        .select(*keys, *coordinates, *AEF_SUMMARY_COLUMNS)
         .sort(keys)
         .collect()
     )
@@ -287,7 +290,7 @@ def prepare_aef_mean_dataset(
         raise ValueError("No plot-years contain a complete 25-pixel AEF patch.")
 
     _write_dataset_csv(dataset, out_path)
-    print(f"Saved mean embeddings for {dataset.height:,} plot-years to {out_path}.")
+    print(f"Saved AEF pixel summaries for {dataset.height:,} plot-years to {out_path}.")
     return out_path
 
 
@@ -315,262 +318,6 @@ def _write_dataset_csv(dataset: pl.DataFrame, out_path: Path) -> None:
         temporary_path.replace(out_path)
     finally:
         temporary_path.unlink(missing_ok=True)
-
-
-def prepare_comp_mean_dataset(
-    icp_data_path: Path = ICP_AXEL_DIR / "icp_species_2017_2024.csv",
-    aef_data_path: Path = AEF_DIR / "aef_mean_2017_2024.csv",
-    out_path: Path = DATA_DIR / "composite_mean_species_2017_2024.csv",
-    force=False,
-) -> Path:
-    """
-    Prepare composite dataset -> observed taxon proportions and AEF features per plot-year. <br>
-    The output dataset columns are :  `plot_id` | `longitude` | `latitude` | `tree_specie` | `year` | `proportion` <br>
-    `force = True` recreates all, even if the output file already exists.
-    """
-    return _prepare_composite(
-        icp_data_path, aef_data_path, out_path, raw=False, force=force
-    )
-
-
-def prepare_comp_raw_dataset(
-    icp_data_path: Path = ICP_AXEL_DIR / "icp_species_2017_2024.csv",
-    aef_data_path: Path = AEF_DIR / "aef_raw_2017_2024.csv",
-    out_path: Path = DATA_DIR / "composite_raw_species_2017_2024.csv",
-    force=False,
-) -> Path:
-    """
-    Prepare composite data with one row per plot-year, taxon, and AEF pixel.
-    Taxon proportions describe the plot-year and are repeated for each pixel.
-    `force = True` recreates all, even if the output file already exists.
-    """
-    return _prepare_composite(
-        icp_data_path, aef_data_path, out_path, raw=True, force=force
-    )
-
-
-def _prepare_composite(icp_data_path, aef_data_path, out_path, *, raw, force) -> Path:
-    if not force and out_path.exists():
-        return out_path
-
-    keys = ["plot_id", "year"]
-    tree_keys = [*keys, "tree_id"]
-
-    trees = (
-        pl.read_csv(
-            icp_data_path,
-            columns=[*tree_keys, "code_tree_species"],
-            schema_overrides={
-                "plot_id": pl.String,
-                "year": pl.Int64,
-                "tree_id": pl.String,
-                "code_tree_species": pl.Int64,
-            },
-        )
-        .drop_nulls()
-        .unique()
-    )
-    if trees.select(pl.struct(tree_keys).n_unique()).item() != trees.height:
-        raise ValueError("Conflicting taxon codes for the same tree and year.")
-
-    composition = (
-        trees.group_by(*keys, "code_tree_species")
-        .len(name="n_trees")
-        .with_columns(proportion=pl.col("n_trees") / pl.col("n_trees").sum().over(keys))
-        .drop("n_trees")
-        .rename({"code_tree_species": "tree_specie"})
-    )
-
-    coordinates = ["longitude", "latitude"]
-    pixel_columns = ["pixel_id"] if raw else []
-    aef = pl.read_csv(
-        aef_data_path,
-        columns=[*keys, *coordinates, *pixel_columns, *BANDS],
-        schema_overrides={
-            "plot_id": pl.String,
-            "year": pl.Int64,
-            **dict.fromkeys(pixel_columns, pl.Int64),
-            **dict.fromkeys([*coordinates, *BANDS], pl.Float64),
-        },
-    ).drop_nulls(keys)
-    if raw:
-        complete = (
-            aef.group_by(keys)
-            .agg(complete=_complete_aef_patch(coordinates))
-            .filter(pl.col("complete"))
-            .select(keys)
-        )
-        aef = aef.join(complete, on=keys, how="semi")
-    else:
-        aef = aef.filter(pl.all_horizontal(pl.col([*coordinates, *BANDS]).is_finite()))
-
-    dataset = (
-        composition.join(aef, on=keys, how="inner", validate="m:m" if raw else "m:1")
-        .select(
-            "plot_id",
-            "longitude",
-            "latitude",
-            "tree_specie",
-            "year",
-            "proportion",
-            *pixel_columns,
-            *BANDS,
-        )
-        .sort([*keys, *pixel_columns, "tree_specie"])
-    )
-    if dataset.is_empty():
-        raise ValueError("No ICP plot-years match valid AlphaEarth embeddings.")
-
-    _write_dataset_csv(dataset, out_path)
-    n_matched = dataset.select(pl.struct(keys).n_unique()).item()
-    n_icp = composition.select(pl.struct(keys).n_unique()).item()
-    print(
-        f"Saved {dataset.height:,} rows for {n_matched:,} of {n_icp:,} ICP plot-years."
-    )
-    return out_path
-
-
-def prepare_focused_mean_species(
-    composite_data_path: Path = DATA_DIR / "composite_mean_species_2017_2024.csv",
-    out_path: Path = DATA_DIR / "focused_mean_species_2017_2024.csv",
-    force=False,
-) -> Path:
-    """
-    Write focused taxon proportions with the coordinates and AEF bands from the composite.
-    Codes 20, 118, and 134 represent beech, Norway spruce, and Scots pine.
-    Code 98 pools oak codes 48, 51, and 98. Code -1 represents all other taxa.
-    Keep all plot-years after grouping, including those dominated by Other.
-    Set force to regenerate the CSV.
-    """
-    return _prepare_focused_species(
-        composite_data_path, out_path, raw=False, force=force
-    )
-
-
-def prepare_focused_raw_species(
-    composite_data_path: Path = DATA_DIR / "composite_raw_species_2017_2024.csv",
-    out_path: Path = DATA_DIR / "focused_raw_species_2017_2024.csv",
-    force=False,
-) -> Path:
-    """
-    Prepare focused taxon proportions with one row per plot-year, class, and AEF pixel.
-    Use the same grouping as prepare_focused_mean_species for all plot-years.
-    `force = True` recreates all, even if the output file already exists.
-    """
-    return _prepare_focused_species(
-        composite_data_path, out_path, raw=True, force=force
-    )
-
-
-def _prepare_focused_species(composite_data_path, out_path, *, raw, force) -> Path:
-    if not force and out_path.exists():
-        return out_path
-
-    keys = ["plot_id", "year"]
-    coordinates = ["longitude", "latitude"]
-    composite = pl.read_csv(
-        composite_data_path,
-        schema_overrides={
-            "plot_id": pl.String,
-            "year": pl.Int64,
-            "tree_specie": pl.Int64,
-        },
-    )
-    taxon = pl.col("tree_specie")
-    # Count each observed taxon proportion once, even when repeated across pixels.
-    taxon_keys = [*keys, "tree_specie"]
-    taxon_proportions = (
-        composite.select(*taxon_keys, "proportion").unique().sort(taxon_keys)
-    )
-    n_taxon_records = taxon_proportions.select(pl.struct(taxon_keys).n_unique()).item()
-    if n_taxon_records != taxon_proportions.height:
-        raise ValueError("Conflicting taxon proportions for the same plot-year.")
-    composition = (
-        taxon_proportions.with_columns(
-            pl.when(taxon.is_in([48, 51, 98]))
-            .then(98)
-            .when(taxon.is_in([20, 118, 134]))
-            .then(taxon)
-            .otherwise(-1)
-            .alias("tree_specie")
-        )
-        .group_by(*keys, "tree_specie", maintain_order=True)
-        .agg(pl.col("proportion").sum())
-    )
-
-    pixel_columns = ["pixel_id"] if raw else []
-    embeddings = composite.select(*keys, *coordinates, *pixel_columns, *BANDS).unique()
-    if raw:
-        n_pixels = embeddings.select(pl.struct(*keys, "pixel_id").n_unique()).item()
-        if n_pixels != embeddings.height:
-            raise ValueError(
-                "Conflicting AEF features for the same plot-year and pixel."
-            )
-    dataset = (
-        composition.join(embeddings, on=keys, validate="m:m" if raw else "m:1")
-        .select(
-            "plot_id",
-            *coordinates,
-            "tree_specie",
-            "year",
-            "proportion",
-            *pixel_columns,
-            *BANDS,
-        )
-        .sort([*keys, *pixel_columns, "tree_specie"])
-    )
-    if dataset.is_empty():
-        raise ValueError("No plot-years have grouped taxon proportions and AEF embeddings.")
-
-    _write_dataset_csv(dataset, out_path)
-    n_plot_years = dataset.select(pl.struct(keys).n_unique()).item()
-    print(
-        f"Saved {n_plot_years:,} plot-years across {dataset['plot_id'].n_unique():,} plots to {out_path}."
-    )
-    return out_path
-
-
-def load_aef_pixel_patches(aef_data_path: Path, plot_years: pl.DataFrame) -> np.ndarray:
-    """Load one row-major 5 x 5 AEF patch per requested plot-year, in input order."""
-    keys = ["plot_id", "year"]
-    requests = plot_years.select(keys).with_row_index("patch_index")
-    pixels = (
-        pl.scan_csv(aef_data_path, schema_overrides={"plot_id": pl.String})
-        .select(*keys, "pixel_id", *BANDS)
-        .unique()
-        .join(requests.lazy(), on=keys, validate="m:1")
-        .sort(["patch_index", "pixel_id"])
-        .collect()
-    )
-    if not (
-        np.array_equal(pixels["patch_index"].to_numpy(), np.repeat(np.arange(requests.height), 25))
-        and np.array_equal(pixels["pixel_id"].to_numpy(), np.tile(np.arange(25), requests.height))
-    ):
-        raise ValueError("Expected exactly one of each pixel ID (0 to 24) per plot-year.")
-
-    values = pixels.select(BANDS).to_numpy()
-    if not np.isfinite(values).all():
-        raise ValueError("Expected finite AEF embeddings for every requested pixel.")
-    return values.reshape(requests.height, 5, 5, len(BANDS))
-
-
-def get_top_n_species(df: pl.DataFrame | pl.LazyFrame, n: int = 20) -> list[int]:
-    """Return ICP taxon codes ranked by the number of plots where they occur."""
-
-    ranked = (
-        df.lazy()
-        .filter(pl.col("proportion") > 0)
-        .select("plot_id", pl.col("tree_specie").cast(pl.Int64))
-        .drop_nulls()
-        .unique()
-        .group_by("tree_specie")
-        .len(name="n_plots")
-        .sort(["n_plots", "tree_specie"], descending=[True, False])
-        .head(n)
-        .select("tree_specie")
-        .collect()
-    )
-    return ranked["tree_specie"].to_list()
 
 
 def _prepare_cc_gr():
