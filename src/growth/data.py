@@ -25,6 +25,9 @@ MAX_PERIOD_YEARS = 6
 MIN_TREES = 10
 COORDS = ["longitude", "latitude"]
 PERIOD_KEYS = ["plot_id", "start_year", "end_year"]
+AEF_PERIOD_KEYS = ["aef_start_year", "aef_end_year"]
+AEF_DURATION = "aef_duration_years"
+AEF_PERIOD_GROWTH = "growth_mm_aef_period"
 TARGET = "growth_mm_year"
 DELTA_BANDS = [f"{band}_delta" for band in MEAN_BANDS]
 COSINE_DISTANCE = "aef_cosine_distance"
@@ -48,17 +51,39 @@ def prepare_icp_growth_dataset(
     out_path: Path = ICP_GROWTH_PATH,
     force: bool = False,
 ) -> Path:
-    """Write eligible 4-6 year diameter increments for individual ICP trees."""
-    if out_path.is_file() and not force:
+    """Write 4-6 year ICP tree intervals overlapping the AEF years."""
+    if not force and _has_aef_period(out_path):
         return out_path
 
-    pairs = _pair_diameters(_read_diameters(gr_path, START_YEAR, END_YEAR))
+    pairs = _with_aef_period(_read_growth_pairs(gr_path))
     if pairs.is_empty():
-        raise ValueError("No eligible ICP tree diameter pairs for 2017-2024.")
+        raise ValueError("No eligible ICP tree diameter pairs overlap the AEF years.")
 
     _write_dataset_csv(pairs, out_path)
     print(f"Saved {pairs.height:,} ICP tree growth intervals to {out_path}.")
     return out_path
+
+
+def _has_aef_period(path: Path) -> bool:
+    return path.is_file() and set(AEF_PERIOD_KEYS).issubset(
+        pl.scan_csv(path, infer_schema=False).collect_schema()
+    )
+
+
+def _read_growth_pairs(path: Path) -> pl.DataFrame:
+    return _pair_diameters(
+        _read_diameters(path, START_YEAR - MAX_PERIOD_YEARS)
+    ).filter(
+        pl.col("end_year") > START_YEAR,
+        pl.col("start_year") < END_YEAR,
+    )
+
+
+def _with_aef_period(frame: pl.DataFrame) -> pl.DataFrame:
+    return frame.with_columns(
+        aef_start_year=pl.max_horizontal("start_year", pl.lit(START_YEAR)),
+        aef_end_year=pl.min_horizontal("end_year", pl.lit(END_YEAR)),
+    )
 
 
 def _pair_diameters(observations: pl.LazyFrame) -> pl.DataFrame:
@@ -126,20 +151,21 @@ def prepare_composite_growth_dataset(
     out_path: Path = COMPOSITE_GROWTH_PATH,
     force: bool = False,
 ) -> Path:
-    """Write plot-period growth with precise coordinates and AEF at both dates."""
-    if out_path.is_file() and not force:
+    """Write plot growth with AEF at both bounds of the overlapping period."""
+    if not force and _has_aef_period(out_path):
         return out_path
 
     if icp_data_path is None:
         icp_data_path = prepare_icp_growth_dataset()
 
-    plots = _plot_growth(
-        pl.read_csv(icp_data_path, schema_overrides={"plot_id": pl.String})
+    pairs = pl.read_csv(icp_data_path, schema_overrides={"plot_id": pl.String})
+    plots = _with_aef_period(_plot_growth(pairs)).filter(
+        pl.col("aef_start_year") < pl.col("aef_end_year")
     )
     features = [*COORDS, *AEF_SUMMARY_COLUMNS]
     aef = _read_aef_summaries(aef_data_path)
     for endpoint in ("start", "end"):
-        year = f"{endpoint}_year"
+        year = f"aef_{endpoint}_year"
         plots = plots.join(
             aef.rename(
                 {
@@ -167,7 +193,11 @@ def prepare_composite_growth_dataset(
     composite = (
         plots.drop(*(f"{column}_end" for column in COORDS))
         .rename({f"{column}_start": column for column in COORDS})
-        .with_columns(_aef_change(start_bands, end_bands))
+        .with_columns(
+            (pl.col("aef_end_year") - pl.col("aef_start_year")).alias(AEF_DURATION),
+            *_aef_change(start_bands, end_bands),
+        )
+        .with_columns((pl.col(TARGET) * pl.col(AEF_DURATION)).alias(AEF_PERIOD_GROWTH))
         .sort(PERIOD_KEYS)
     )
     _write_dataset_csv(composite, out_path)
@@ -185,14 +215,10 @@ def prepare_composite_growth_std_year_dataset(
     if out_path.is_file() and not force:
         return out_path
 
-    pairs = _pair_diameters(
-        _read_diameters(gr_path, START_YEAR - MAX_PERIOD_YEARS)
-    ).filter(
-        pl.col("end_year") > START_YEAR,
-        pl.col("start_year") < END_YEAR,
-    )
     return _write_annual_growth(
-        _plot_growth(pairs), _read_aef_summaries(aef_data_path), out_path
+        _plot_growth(_read_growth_pairs(gr_path)),
+        _read_aef_summaries(aef_data_path),
+        out_path,
     )
 
 
@@ -292,13 +318,7 @@ def _aef_change(start_bands: list[str], end_bands: list[str]) -> list[pl.Expr]:
     ]
 
 
-def _read_diameters(
-    path: Path, start_year: int, end_year: int | None = None
-) -> pl.LazyFrame:
-    year = pl.col("date").dt.year()
-    within_years = year >= start_year
-    if end_year is not None:
-        within_years &= year <= end_year
+def _read_diameters(path: Path, start_year: int) -> pl.LazyFrame:
     return (
         pl.scan_csv(path, separator=";", infer_schema=False)
         .select(
@@ -328,7 +348,7 @@ def _read_diameters(
             diameter_method=pl.col("code_diameter"),
         )
         .filter(
-            within_years,
+            pl.col("date").dt.year() >= start_year,
             pl.col("diameter_cm").is_finite() & pl.col("diameter_cm").gt(0),
             pl.all_horizontal(
                 pl.col(

@@ -12,10 +12,8 @@ from forest_coverage.constants import *
 
 def make_patches(region_id, lon, lat, transformer):
     """
-    Select 250 random patchs per region.
-    Region is defined by a square of 80 x 80 km centered on lon, lat.
-    Each patch is at least 500 m away from another.
-    Return features and area of the patchs.
+    Select 250 single-pixel patches from a 40 km square around lon, lat.
+    Candidate patch centers are 500 m apart.
     """
     x0, y0 = transformer.transform(lon, lat)
     rng = np.random.default_rng(SEED)
@@ -29,11 +27,11 @@ def make_patches(region_id, lon, lat, transformer):
 
     for patch_number, index in enumerate(selected):
         # Align to the grid (10 m)
-        x = np.floor((x0 + grid_x.ravel()[index]) / 10) * 10
-        y = np.floor((y0 + grid_y.ravel()[index]) / 10) * 10
+        x = np.floor((x0 + grid_x.ravel()[index]) / PIXEL_M) * PIXEL_M
+        y = np.floor((y0 + grid_y.ravel()[index]) / PIXEL_M) * PIXEL_M
 
         geometry = ee.Geometry.Rectangle(
-            [float(x - 50), float(y - 50), float(x + 60), float(y + 60)],
+            [float(x), float(y), float(x + PIXEL_M), float(y + PIXEL_M)],
             proj=CRS,
             geodesic=False,
         )
@@ -44,14 +42,14 @@ def make_patches(region_id, lon, lat, transformer):
                 {
                     "patch_id": f"{region_id}_{patch_number:03d}",
                     "region_id": region_id,
-                    "x": float(x + 5),
-                    "y": float(y + 5),
+                    "x": float(x + PIXEL_M / 2),
+                    "y": float(y + PIXEL_M / 2),
                     "year": YEAR,
                 },
             )
         )
 
-    # Whole englobing area (square) + 2 x 500 (space between patchs)
+    # Mosaic footprint with a 1 km margin around the sampling grid.
     area = ee.Geometry.Rectangle(
         [x0 - 21_000, y0 - 21_000, x0 + 21_000, y0 + 21_000],
         proj=CRS,

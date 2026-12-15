@@ -5,14 +5,18 @@ from tempfile import NamedTemporaryFile
 
 import joblib
 import numpy as np
+import polars as pl
 import torch
+from matplotlib.colors import LogNorm
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
 from sklearn.preprocessing import StandardScaler
 from torch import nn
 
 MODEL_FAMILIES = ("Logistic regression", "Random forest", "Dense network")
 MODEL_DIR = Path(__file__).resolve().parent / "models"
+FOLD_SCORES_DIR = Path(__file__).resolve().parents[1] / "data" / "fold_scores"
 
 
 @dataclass
@@ -84,6 +88,102 @@ def predict_model(model, features, *, probabilities=False) -> np.ndarray:
     """Predict with a fitted model, optionally returning class probabilities."""
     predict = model.predict_proba if probabilities else model.predict
     return predict(features)
+
+
+def fold_scores(observed, predictions, test_masks, score) -> np.ndarray:
+    """Return one held-out score per prediction and test fold."""
+    return np.array([
+        [score(observed[test], estimate[test]) for test in test_masks]
+        for estimate in predictions
+    ])
+
+
+def fold_score_std(observed, predictions, test_masks, score) -> np.ndarray:
+    """Return the sample standard deviation of the held-out scores for each prediction."""
+    return fold_scores(observed, predictions, test_masks, score).std(axis=1, ddof=1)
+
+
+def save_regression_fold_scores(study, observed, predictions, winners, test_masks) -> Path:
+    """Save the held-out errors of the references and selected models."""
+    metrics = {"MAE": mean_absolute_error, "RMSE": root_mean_squared_error}
+    rows = []
+    estimates = list(predictions.values())
+    for metric, score in metrics.items():
+        errors = fold_scores(observed, estimates, test_masks, score)
+        for name, values in zip(predictions, errors):
+            family = winners.get(name, "Reference")
+            rows.extend(
+                (name, family, metric, fold, error)
+                for fold, error in enumerate(values, start=1)
+            )
+    path = FOLD_SCORES_DIR / f"{study}.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(rows, schema=["input", "model", "metric", "fold", "error"], orient="row").write_csv(path)
+    return path
+
+
+def plot_fold_boxplots(ax, scores, labels, colors, *, width=None):
+    """Draw horizontal box plots with the individual fold scores."""
+    edge = "#263643"
+    artists = ax.boxplot(
+        scores.T,
+        orientation="horizontal",
+        widths=width,
+        whis=(0, 100),
+        patch_artist=True,
+        manage_ticks=False,
+        medianprops={"color": edge, "linewidth": 1.5},
+    )
+    for box, color in zip(artists["boxes"], colors):
+        box.set_facecolor(color)
+        box.set_alpha(0.7)
+    for position, values in enumerate(scores, start=1):
+        ax.scatter(
+            values,
+            np.full(len(values), position),
+            s=16,
+            facecolors="white",
+            edgecolors=edge,
+            linewidths=0.7,
+            zorder=3,
+        )
+    ax.set_yticks(range(1, len(labels) + 1), labels)
+    ax.set_ylim(0.5, len(labels) + 0.5)
+
+
+def plot_observed_vs_predicted(fig, axes, observed, predictions, winners, target, *, limit_step=1):
+    """Draw prediction hexagons with a shared log count scale for the figure."""
+    panels = np.asarray(axes).ravel()
+    maximum = max(observed.max(), *(estimate.max() for estimate in predictions.values()))
+    limit = limit_step * np.ceil(maximum / limit_step)
+    hexagons = []
+    for ax, (name, estimate) in zip(panels, predictions.items()):
+        hexagons.append(
+            ax.hexbin(
+                observed, estimate, gridsize=24, extent=(0, limit, 0, limit),
+                mincnt=1, cmap="Blues",
+            )
+        )
+        ax.plot([0, limit], [0, limit], "--", color="#576779", linewidth=1)
+        ax.set(
+            title=f"{name}\n{winners[name]}",
+            xlim=(0, limit), ylim=(0, limit), aspect="equal",
+        )
+        ax.text(
+            0.05, 0.94, f"$R^2$ = {r2_score(observed, estimate):.2f}",
+            transform=ax.transAxes, va="top",
+            bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.85},
+        )
+    for ax in panels[len(hexagons):]:
+        ax.set_visible(False)
+
+    max_count = max(collection.get_array().max() for collection in hexagons)
+    norm = LogNorm(vmin=1, vmax=max(2, max_count))
+    for collection in hexagons:
+        collection.set_norm(norm)
+    fig.colorbar(hexagons[0], ax=list(panels), label="Observations per hexagon")
+    fig.supxlabel(f"Observed {target}")
+    fig.supylabel(f"Predicted {target}")
 
 
 def _fit_dense(x_train, targets, output_size, *, seed, class_weights=None):

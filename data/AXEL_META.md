@@ -75,3 +75,15 @@ Run `python src/density/data.py` to prepare these CSVs. The [density pipeline](.
 | `composite_transitions` | `composite_density_transitions_2017_2024.csv` | Plot, inventory pair and pairing method with AEF at both dates |
 
 The annual composite keeps the reported `density` in stems/ha, the count-based check, the `corroborated` flag and all 192 AEF summary columns. The transitions composite keeps the ICP starting and ending densities, the signed change and the AEF coordinates and summaries suffixed with `_start` and `_end`.
+
+## Diameter growth
+
+Run `python src/growth/data.py` to prepare these CSVs. The [growth pipeline](../src/growth/data.py) pairs diameter measurements from the same tree 4 to 6 years apart when the pair overlaps the AEF window. A plot-period requires at least 10 eligible tree pairs.
+
+| Key | CSV | One row per |
+|---|---|---|
+| `icp` | `ICP/axel/icp_growth_2017_2024.csv` | Tree and ICP measurement period |
+| `composite` | `composite_growth_2017_2024.csv` | Plot and ICP period with AEF at both clipped bounds |
+| `composite_std_year` | `composite_growth_std_year_2017_2024.csv` | Plot, ICP period and AEF year |
+
+`start_year` and `end_year` record the original ICP measurement years. In the plot-period composite, `aef_start_year` and `aef_end_year` delimit the overlap with 2017–2024. These years identify the embeddings suffixed with `_start` and `_end`. The AEF change is calculated between those embeddings. `growth_mm_year` is the median tree increment rate over the full ICP period. `growth_mm_aef_period` multiplies that rate by `aef_duration_years` to estimate the cumulative diameter increment over the overlap. The annualized composite repeats the same ICP rate for each available AEF year within the overlap, excluding the starting year.
